@@ -131,21 +131,19 @@ function buildHostList({ dbPath, decryptFirstJson, sessionConns }) {
 
   if (hostsByLocal.size === 0) return null; // normalized model not present; caller falls back
 
-  // The 'ssh_config' marker matches two entity kinds that share local_id:
+  // The 'ssh_config' marker matches two entity kinds. Each store numbers local_id
+  // on its own, so they can only be joined through ssh_config.local_id:
   //  - a host entity: { id: <host id>, address|hosts_chain, ssh_config:{local_id}, ... }
   //  - an ssh_config link: { id: <ssh_config id>, ssh_config:{local_id}, identity:{local_id} }
-  // We take the host's big id from the host entity (it carries address/hosts_chain)
-  // and the ssh_config/identity local ids from whichever entity has them.
-  const relByHost = new Map();     // host.local_id -> { sshConfigLocal, identityLocal }
+  const configByHost = new Map();     // host.local_id -> ssh_config.local_id
+  const identityByConfig = new Map(); // ssh_config.local_id -> identity.local_id
   const hostBigByLocal = new Map(); // host.local_id -> host big id
   for (const e of scanV8Entities(records, 'ssh_config', e => e.ssh_config && e.ssh_config.local_id != null && e.local_id != null)) {
-    const cur = relByHost.get(e.local_id) || {};
-    if (cur.sshConfigLocal == null) cur.sshConfigLocal = e.ssh_config.local_id;
-    if (cur.identityLocal == null && e.identity && e.identity.local_id != null) cur.identityLocal = e.identity.local_id;
-    relByHost.set(e.local_id, cur);
-    // Host entity (has address/hosts_chain) → its id is the host id.
-    if ((e.address !== undefined || e.hosts_chain !== undefined) && e.id != null) {
-      hostBigByLocal.set(e.local_id, e.id);
+    if (e.address !== undefined || e.hosts_chain !== undefined) {
+      configByHost.set(e.local_id, e.ssh_config.local_id);
+      if (e.id != null) hostBigByLocal.set(e.local_id, e.id);
+    } else if (e.identity && e.identity.local_id != null) {
+      identityByConfig.set(e.ssh_config.local_id, e.identity.local_id);
     }
   }
   // From connection/session entities: host.local_id -> ssh_key.local_id, and
@@ -182,19 +180,19 @@ function buildHostList({ dbPath, decryptFirstJson, sessionConns }) {
 
   const out = [];
   for (const [local, addrRec] of [...hostsByLocal.entries()].sort((a, b) => a[0] - b[0])) {
-    const rel = relByHost.get(local) || {};
+    const sshConfigLocal = configByHost.get(local);
     const address = String(addrRec.address || '').trim();
     const label = addrRec.label || address;
 
-    const idn = rel.identityLocal != null ? identByLocal.get(rel.identityLocal) : null;
+    const idn = identByLocal.get(identityByConfig.get(sshConfigLocal)) || null;
     const normUser = (idn && idn.username) || null;
     let username = normUser;
-    let port = (rel.sshConfigLocal != null && sshcfgByLocal.get(rel.sshConfigLocal) && sshcfgByLocal.get(rel.sshConfigLocal).port) || null;
+    let port = (sshConfigLocal != null && sshcfgByLocal.get(sshConfigLocal) && sshcfgByLocal.get(sshConfigLocal).port) || null;
     let password = null, privateKey = null, passphrase = null, keyLabel = null;
 
     // The host's authoritative big id (for credential/chain matching) comes from
     // the session entity; the relation's own id is the ssh_config id.
-    const hostBig = hostBigByLocal.get(local) ?? rel.big;
+    const hostBig = hostBigByLocal.get(local);
 
     // Match the session-derived connection ONLY by stable identity: big host id,
     // or address+username. Never by address alone — a single address can host
@@ -215,6 +213,12 @@ function buildHostList({ dbPath, decryptFirstJson, sessionConns }) {
       privateKey = sess.privateKey || null;
       passphrase = sess.passphrase || null;
       keyLabel = sess.keyLabel || null;
+      // The session's password is only a guess (termius-lib picks it by username,
+      // so all 'root' hosts share one). The host's own saved identity wins.
+      if (!privateKey && idn) {
+        username = idn.username || username;
+        password = idn.password || null;
+      }
     } else {
       // Never connected: derive from the normalized identity. An empty password
       // means key auth; attach the key from a session link if any, else the
